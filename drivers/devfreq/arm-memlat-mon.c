@@ -28,6 +28,7 @@
 #include <linux/mutex.h>
 #include <linux/kthread.h>
 #include <linux/freezer.h>
+#include <linux/sched/stat.h>
 
 enum common_ev_idx {
 	INST_IDX,
@@ -140,6 +141,7 @@ struct memlat_cpu_grp {
 	wait_queue_head_t	waitq;
 	atomic_t		kick;
 	struct hrtimer		timer;
+	atomic_t		idle_paused;
 	unsigned int		update_ms;
 
 	unsigned int		num_mons;
@@ -160,6 +162,11 @@ struct memlat_mon_spec {
 #define to_devstats(mon, cpu) \
 	(&mon->hw.core_stats[cpu - cpumask_first(&mon->cpus)])
 #define to_mon(hwmon) container_of(hwmon, struct memlat_mon, hw)
+
+static DEFINE_PER_CPU(struct memlat_cpu_grp *, per_cpu_grp);
+static DEFINE_PER_CPU(bool, cpu_is_idle);
+static DEFINE_MUTEX(notify_lock);
+static int idle_register_cnt;
 
 #define MAX_COUNT_LIM 0xFFFFFFFFFFFFFFFF
 static inline void read_event(struct event_data *event)
@@ -345,6 +352,71 @@ static enum hrtimer_restart memlat_hrtimer_handler(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+/*
+ * When the last window had no cycles on any CPU and all CPUs are idle, we
+ * mark that as quiet. Exclude the sampler's CPU making sure there's nothing
+ * else queued.
+ */
+static bool memlat_grp_quiet(struct memlat_cpu_grp *cpu_grp)
+{
+	unsigned int cpu, this_cpu = get_cpu();
+
+	for_each_cpu(cpu, &cpu_grp->cpus) {
+		if (!cpu_online(cpu))
+			continue;
+
+		if (cpu == this_cpu) {
+			if (!single_task_running()) {
+				put_cpu();
+				return false;
+			}
+		} else if (!smp_load_acquire(per_cpu_ptr(&cpu_is_idle, cpu)) ||
+			   to_common_evs(cpu_grp, cpu)[CYC_IDX].last_delta) {
+			put_cpu();
+			return false;
+		}
+	}
+
+	put_cpu();
+	return true;
+}
+
+/* Returns true if the caller must not re-arm the timer */
+static bool memlat_try_pause(struct memlat_cpu_grp *cpu_grp)
+{
+	if (!memlat_grp_quiet(cpu_grp))
+		return false;
+
+	/* Publish pause before re-reading idle_paused */
+	atomic_xchg(&cpu_grp->idle_paused, 1);
+	if (memlat_grp_quiet(cpu_grp))
+		return true;
+
+	/*
+	 * A CPU woke up in-between. If its resume path already took the
+	 * pause, it also re-armed the timer. Otherwise, undo and let the
+	 * caller re-arm.
+	 */
+	return atomic_cmpxchg(&cpu_grp->idle_paused, 1, 0) != 1;
+}
+
+/* Resume sampling */
+static void memlat_resume(struct memlat_cpu_grp *cpu_grp)
+{
+	if (!atomic_read(&cpu_grp->idle_paused) ||
+	    atomic_cmpxchg(&cpu_grp->idle_paused, 1, 0) != 1)
+		return;
+
+	/* 
+	 * Since the counters were frozen while idle, measure them from
+	 * the point of wakeup.
+	 */
+	cpu_grp->last_update_ts = ktime_get();
+	if (cpu_grp->update_ms != UINT_MAX)
+		hrtimer_start(&cpu_grp->timer, ms_to_ktime(cpu_grp->update_ms),
+			      HRTIMER_MODE_REL_PINNED);
+}
+
 static int memlat_thread(void *data)
 {
 	int err;
@@ -384,7 +456,8 @@ static int memlat_thread(void *data)
 				mutex_unlock(&df->lock);
 			}
 
-			if (cpu_grp->update_ms != UINT_MAX)
+			if (cpu_grp->update_ms != UINT_MAX &&
+			    !memlat_try_pause(cpu_grp))
 				hrtimer_start(&cpu_grp->timer,
 					      ms_to_ktime(cpu_grp->update_ms),
 					      HRTIMER_MODE_REL);
@@ -395,6 +468,32 @@ static int memlat_thread(void *data)
 
 	return 0;
 }
+
+static int memlat_idle_notif(struct notifier_block *nb, unsigned long action,
+			     void *data)
+{
+	struct memlat_cpu_grp *cpu_grp;
+
+	switch (action) {
+	case IDLE_START:
+		smp_store_release(this_cpu_ptr(&cpu_is_idle), true);
+		break;
+	case IDLE_END:
+		__this_cpu_write(cpu_is_idle, false);
+		/* Barrier here to pair with atomic_xchg() in memlat_try_pause() */
+		smp_mb();
+		cpu_grp = this_cpu_read(per_cpu_grp);
+		if (unlikely(cpu_grp && atomic_read(&cpu_grp->idle_paused)))
+			memlat_resume(cpu_grp);
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block memlat_event_idle_nb = {
+	.notifier_call = memlat_idle_notif,
+};
 
 static int start_hwmon(struct memlat_hwmon *hw)
 {
@@ -451,10 +550,17 @@ static int start_hwmon(struct memlat_hwmon *hw)
 
 	mon->is_active = true;
 
-	if (should_init_cpu_grp)
-		hrtimer_start(&cpu_grp->timer,
-			      ms_to_ktime(cpu_grp->update_ms),
-			      HRTIMER_MODE_REL);
+	if (should_init_cpu_grp) {
+		mutex_lock(&notify_lock);
+		if (!idle_register_cnt)
+			idle_notifier_register(&memlat_event_idle_nb);
+		idle_register_cnt++;
+		mutex_unlock(&notify_lock);
+		if (cpu_grp->update_ms != UINT_MAX)
+			hrtimer_start(&cpu_grp->timer,
+				      ms_to_ktime(cpu_grp->update_ms),
+				      HRTIMER_MODE_REL);
+	}
 
 unlock_out:
 	if (ret < 0 && should_init_cpu_grp) {
@@ -502,11 +608,17 @@ static void stop_hwmon(struct memlat_hwmon *hw)
 	if (!cpu_grp->num_active_mons) {
 		struct task_struct *thread;
 
+		atomic_set(&cpu_grp->idle_paused, 0);
 		hrtimer_cancel(&cpu_grp->timer);
 		thread = cpu_grp->thread;
 		cpu_grp->thread = NULL;
 		free_common_evs(cpu_grp);
 		mutex_unlock(&cpu_grp->mons_lock);
+
+		mutex_lock(&notify_lock);
+		if (!--idle_register_cnt)
+			idle_notifier_unregister(&memlat_event_idle_nb);
+		mutex_unlock(&notify_lock);
 
 		if (thread)
 			kthread_stop(thread);
@@ -534,12 +646,14 @@ static void set_update_ms(struct memlat_cpu_grp *cpu_grp)
 
 	if (new_update_ms != cpu_grp->update_ms) {
 		cpu_grp->update_ms = new_update_ms;
-		if (new_update_ms == UINT_MAX)
+		if (new_update_ms == UINT_MAX) {
+			atomic_set(&cpu_grp->idle_paused, 0);
 			hrtimer_cancel(&cpu_grp->timer);
-		else
+		} else if (!atomic_read(&cpu_grp->idle_paused)) {
 			hrtimer_start(&cpu_grp->timer,
 				      ms_to_ktime(new_update_ms),
 				      HRTIMER_MODE_REL);
+		}
 	}
 }
 
@@ -611,7 +725,7 @@ static int memlat_cpu_grp_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct memlat_cpu_grp *cpu_grp;
 	int ret = 0;
-	unsigned int event_id, num_cpus, num_mons;
+	unsigned int event_id, num_cpus, num_mons, cpu;
 
 	cpu_grp = devm_kzalloc(dev, sizeof(*cpu_grp), GFP_KERNEL);
 	if (!cpu_grp)
@@ -672,7 +786,11 @@ static int memlat_cpu_grp_probe(struct platform_device *pdev)
 	cpu_grp->timer.function = memlat_hrtimer_handler;
 	init_waitqueue_head(&cpu_grp->waitq);
 	atomic_set(&cpu_grp->kick, 0);
+	atomic_set(&cpu_grp->idle_paused, 0);
 	cpu_grp->update_ms = DEFAULT_UPDATE_MS;
+
+	for_each_cpu(cpu, &cpu_grp->cpus)
+		per_cpu(per_cpu_grp, cpu) = cpu_grp;
 
 	dev_set_drvdata(dev, cpu_grp);
 
