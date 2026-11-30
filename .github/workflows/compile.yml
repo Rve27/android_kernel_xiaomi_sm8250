@@ -19,7 +19,7 @@ jobs:
           tar -xzf clang-r574158.tar.gz -C aosp-clang
 
       - name: Compile kernel
-        run: ./scripts/compile.sh -d vendor/xiaomi/alioth_defconfig -c $PWD/aosp-clang -U Rve -H RvEnterprises --clean > /dev/null 2>&1
+        run: ./scripts/compile.sh -d vendor/xiaomi/alioth_defconfig -c $PWD/aosp-clang -u Rve -H RvEnterprises --clean > /dev/null 2>&1
 
       - name: Upload Image & DTBO
         uses: actions/upload-artifact@v7
