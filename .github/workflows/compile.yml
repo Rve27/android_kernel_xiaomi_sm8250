@@ -14,7 +14,7 @@ jobs:
 
       - name: Get AOSP Clang
         run: |
-          wget https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f6b1d28edf435e1bf40c9a869adf1727522d1434/clang-r574158.tar.gz
+          wget https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f6b1d28edf435e1bf40c9a869adf1727522d1434/clang-r574158.tar.gz >/dev/null 2>&1
           mkdir aosp-clang
           tar -xzf clang-r574158.tar.gz -C aosp-clang
 
