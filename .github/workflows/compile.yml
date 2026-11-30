@@ -12,14 +12,29 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Restore AOSP Clang cache
+        id: clang-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: aosp-clang
+          key: aosp-clang-r574158-linux-x86
+
       - name: Get AOSP Clang
+        if: steps.clang-cache.outputs.cache-hit != 'true'
         run: |
           wget https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f6b1d28edf435e1bf40c9a869adf1727522d1434/clang-r574158.tar.gz >/dev/null 2>&1
           mkdir aosp-clang
           tar -xzf clang-r574158.tar.gz -C aosp-clang
 
+      - name: Save AOSP Clang cache
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: aosp-clang
+          key: aosp-clang-r574158-linux-x86
+
       - name: Compile kernel
-        run: ./scripts/compile.sh -d vendor/xiaomi/alioth_defconfig -c $PWD/aosp-clang -u Rve -H RvEnterprises --clean > /dev/null 2>&1
+        run: ./scripts/compile.sh -d vendor/xiaomi/alioth_defconfig -c $PWD/aosp-clang -u Rve -H RvEnterprises --clean
 
       - name: Upload Image & DTBO
         uses: actions/upload-artifact@v7
