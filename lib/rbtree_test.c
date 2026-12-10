@@ -94,8 +94,8 @@ static inline u32 augment_recompute(struct test_node *node)
 	return max;
 }
 
-RB_DECLARE_CALLBACKS(static, augment_callbacks, struct test_node, rb,
-		     u32, augmented, augment_recompute)
+RB_DECLARE_CALLBACKS_MAX(static, augment_callbacks, struct test_node, rb,
+			 u32, augmented, augment_recompute)
 
 static void insert_augmented(struct test_node *node,
 			     struct rb_root_cached *root)
