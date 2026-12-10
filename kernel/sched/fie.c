@@ -115,7 +115,7 @@ static DEFINE_PER_CPU(struct cpu_pmu, cpu_pmu_evs) = {
 
 static DEFINE_PER_CPU_READ_MOSTLY(bool, cpu_has_amu);
 static DEFINE_PER_CPU_READ_MOSTLY(bool, cpu_has_amu_const);
-static DEFINE_PER_CPU_READ_MOSTLY(u32, cpu_max_freq);
+static DEFINE_PER_CPU_READ_MOSTLY(u32, fie_cpu_max_freq);
 
 enum cpu_throttle_src {
 	CPU_CPUFREQ_THROTTLE,
@@ -169,7 +169,7 @@ void fie_init_cpu_domain(const struct cpumask *cpus, unsigned int max_freq)
 	int cpu;
 
 	for_each_cpu(cpu, cpus)
-		per_cpu(cpu_max_freq, cpu) = max_freq;
+		per_cpu(fie_cpu_max_freq, cpu) = max_freq;
 
 	t = kzalloc(sizeof(*t), GFP_KERNEL);
 	BUG_ON(!t);
@@ -231,6 +231,7 @@ release_pevs:
 	return PTR_ERR(cpev->pev[i]);
 }
 
+#ifdef CONFIG_ARM64_AMU_EXTN
 static noinline void __aligned(L1_CACHE_BYTES)
 fie_amu_const_read(struct pmu_stat *stat)
 {
@@ -259,6 +260,7 @@ fie_amu_read(struct pmu_stat *stat)
 
 	*stat = (typeof(*stat)){ cntpct, cntpct, cpu_cyc };
 }
+#endif
 
 static noinline void __aligned(L1_CACHE_BYTES)
 fie_pmu_read(struct pmu_stat *stat)
@@ -276,6 +278,7 @@ fie_pmu_read(struct pmu_stat *stat)
 
 static void pmu_get_stats(struct pmu_stat *stat)
 {
+#ifdef CONFIG_ARM64_AMU_EXTN
 	int cpu = raw_smp_processor_id();
 
 	if (likely(per_cpu(cpu_has_amu, cpu))) {
@@ -286,6 +289,9 @@ static void pmu_get_stats(struct pmu_stat *stat)
 	} else {
 		fie_pmu_read(stat);
 	}
+#else
+	fie_pmu_read(stat);
+#endif
 }
 
 #define pmu_read_cur_ptrs(pmu, val1, val2) \
@@ -351,7 +357,8 @@ static void update_thermal_pressure(struct throt_data *t,
 		if (t->cap[i] < capped_freq)
 			capped_freq = t->cap[i];
 	}
-	arch_update_thermal_pressure(&t->cpus, capped_freq);
+	arch_set_max_freq_scale(&t->cpus,
+				min(capped_freq, per_cpu(fie_cpu_max_freq, t->cpu)));
 }
 
 void fie_cpufreq_pressure(int cpu, unsigned int cap)
@@ -443,7 +450,7 @@ static void update_cpu_hw_throttle(void)
 		goto reset_stats;
 
 	/* Calculate the measured frequency */
-	max_freq = per_cpu(cpu_max_freq, cpu);
+	max_freq = per_cpu(fie_cpu_max_freq, cpu);
 	ns = cntpct_to_ns(htd->const_cyc);
 	freq = min(max_freq, USEC_PER_SEC * htd->cpu_cyc / ns);
 
@@ -574,13 +581,15 @@ static void update_freq_scale(int cpu, struct rq *rq, bool local_cpu)
 
 	if (rq->cpu == cpu) {
 		if (sfd->const_cyc >= cpu_min_sample_cntpct) {
-			u64 max_freq = per_cpu(cpu_max_freq, cpu);
-			u64 freq, ns = cntpct_to_ns(sfd->const_cyc);
+			if (likely(sfd->cpu_cyc)) {
+				u64 max_freq = per_cpu(fie_cpu_max_freq, cpu);
+				u64 freq, ns = cntpct_to_ns(sfd->const_cyc);
 
-			freq = min(max_freq, USEC_PER_SEC * sfd->cpu_cyc / ns);
-			
-			per_cpu(arch_freq_scale, cpu) =
-				SCHED_CAPACITY_SCALE * freq / max_freq;
+				freq = min(max_freq, USEC_PER_SEC * sfd->cpu_cyc / ns);
+
+				per_cpu(freq_scale, cpu) =
+					SCHED_CAPACITY_SCALE * freq / max_freq;
+			}
 			reset_sfd_data(sfd);
 		} else if (sfd->const_cyc) {
 			sfd->stale = true;
