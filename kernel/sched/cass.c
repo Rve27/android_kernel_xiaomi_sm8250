@@ -91,8 +91,8 @@ void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync)
 static __always_inline
 bool cass_prime_cpu(const struct cass_cpu_cand *c)
 {
-	return cpumask_test_cpu(c->cpu, cpu_prime_mask) &&
-	       cpumask_weight(cpu_prime_mask) == 1;
+	return c->cap_max == SCHED_CAPACITY_SCALE &&
+	       c->cap_max > arch_scale_cpu_capacity(NULL, 0);
 }
 
 /* Returns true if @a is a better CPU than @b */
@@ -246,7 +246,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		 * only running task.
 		 */
 		if ((sync && cpu == this_cpu && rq->nr_running == 1) ||
-		    available_idle_cpu(cpu) || sched_idle_cpu(cpu)) {
+		    available_idle_cpu(cpu)) {
 			/*
 			 * A non-idle candidate may be better when @p is uclamp
 			 * boosted. Otherwise, always prefer idle candidates.
