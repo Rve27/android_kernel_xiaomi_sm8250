@@ -542,6 +542,11 @@ __bpf_kfunc static u32 bbr_tso_segs(struct sock *sk, unsigned int mss_now)
 	return bbr_tso_segs_generic(sk, mss_now, sk->sk_gso_max_size);
 }
 
+static u32 bbr_min_tso_segs(struct sock *sk)
+{
+	return bbr_tso_segs(sk, tcp_sk(sk)->mss_cache);
+}
+
 /* Like bbr_tso_segs(), using mss_cache, ignoring driver's sk_gso_max_size. */
 static u32 bbr_tso_segs_goal(struct sock *sk)
 {
@@ -2179,8 +2184,6 @@ __bpf_kfunc static void bbr_init(struct sock *sk)
 	bbr->alpha_last_delivered = 0;
 	bbr->alpha_last_delivered_ce = 0;
 	bbr->plb.pause_until = 0;
-
-	tp->fast_ack_mode = bbr_fast_ack_mode ? 1 : 0;
 }
 
 /* BBR marks the current round trip as a loss round. */
@@ -2367,7 +2370,7 @@ __bpf_kfunc static void bbr_set_state(struct sock *sk, u8 new_state)
 
 
 static struct tcp_congestion_ops tcp_bbr_cong_ops __read_mostly = {
-	.flags		= TCP_CONG_NON_RESTRICTED | TCP_CONG_WANTS_CE_EVENTS,
+	.flags		= TCP_CONG_NON_RESTRICTED,
 	.name		= "bbr",
 	.owner		= THIS_MODULE,
 	.init		= bbr_init,
@@ -2377,11 +2380,14 @@ static struct tcp_congestion_ops tcp_bbr_cong_ops __read_mostly = {
 	.undo_cwnd	= bbr_undo_cwnd,
 	.cwnd_event	= bbr_cwnd_event,
 	.ssthresh	= bbr_ssthresh,
-	.tso_segs	= bbr_tso_segs,
+	.min_tso_segs	= bbr_min_tso_segs,
 	.get_info	= bbr_get_info,
 	.set_state	= bbr_set_state,
 };
 
+static int __init bbr_register(void)
+{
+	BUILD_BUG_ON(sizeof(struct bbr) > ICSK_CA_PRIV_SIZE);
 	return tcp_register_congestion_control(&tcp_bbr_cong_ops);
 }
 
