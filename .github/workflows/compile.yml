@@ -2,7 +2,7 @@ name: Compile kernel
 
 on:
   push:
-    branches: [ "lineage-24.0" ]
+    branches: [ "eevdf" ]
   workflow_dispatch:
 
 jobs:
