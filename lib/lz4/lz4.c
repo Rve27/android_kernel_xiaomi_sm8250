@@ -102,6 +102,7 @@
 #define LZ4_STATIC_LINKING_ONLY
 #endif
 #include "lz4.h"
+#include <linux/slab.h>
 /* see also "memory routines" below */
 
 /*-************************************
@@ -1130,10 +1131,10 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
 			int searchMatchNb = acceleration << LZ4_skipTrigger;
 			do {
 				U32 const h = forwardH;
-				U32 const current = (U32)(forwardIp - base);
+				U32 const currIdx = (U32)(forwardIp - base);
 				U32 matchIndex = LZ4_getIndexOnHash(
 					h, cctx->hashTable, tableType);
-				assert(matchIndex <= current);
+				assert(matchIndex <= currIdx);
 				assert(forwardIp - base <
 				       (ptrdiff_t)(2 GB - 1));
 				ip = forwardIp;
@@ -1180,29 +1181,29 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
 				}
 				forwardH =
 					LZ4_hashPosition(forwardIp, tableType);
-				LZ4_putIndexOnHash(current, h, cctx->hashTable,
+				LZ4_putIndexOnHash(currIdx, h, cctx->hashTable,
 						   tableType);
 
 				DEBUGLOG(7,
 					 "candidate at pos=%u  (offset=%u \n",
-					 matchIndex, current - matchIndex);
+					 matchIndex, currIdx - matchIndex);
 				if ((dictIssue == dictSmall) &&
 				    (matchIndex < prefixIdxLimit)) {
 					continue;
 				} /* match outside of valid area */
-				assert(matchIndex < current);
+				assert(matchIndex < currIdx);
 				if (((tableType != byU16) ||
 				     (LZ4_DISTANCE_MAX <
 				      LZ4_DISTANCE_ABSOLUTE_MAX)) &&
-				    (matchIndex + LZ4_DISTANCE_MAX < current)) {
+				    (matchIndex + LZ4_DISTANCE_MAX < currIdx)) {
 					continue;
 				} /* too far */
-				assert((current - matchIndex) <=
+				assert((currIdx - matchIndex) <=
 				       LZ4_DISTANCE_MAX); /* match now expected within distance */
 
 				if (LZ4_read32(match) == LZ4_read32(ip)) {
 					if (maybe_extMem)
-						offset = current - matchIndex;
+						offset = currIdx - matchIndex;
 					break; /* match found */
 				}
 
@@ -1426,10 +1427,10 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
 		} else { /* byU32, byU16 */
 
 			U32 const h = LZ4_hashPosition(ip, tableType);
-			U32 const current = (U32)(ip - base);
+			U32 const currIdx = (U32)(ip - base);
 			U32 matchIndex = LZ4_getIndexOnHash(h, cctx->hashTable,
 							    tableType);
-			assert(matchIndex < current);
+			assert(matchIndex < currIdx);
 			if (dictDirective == usingDictCtx) {
 				if (matchIndex < startIndex) {
 					/* there was no match, try the dictionary */
@@ -1459,9 +1460,9 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
 			} else { /* single memory segment */
 				match = base + matchIndex;
 			}
-			LZ4_putIndexOnHash(current, h, cctx->hashTable,
+			LZ4_putIndexOnHash(currIdx, h, cctx->hashTable,
 					   tableType);
-			assert(matchIndex < current);
+			assert(matchIndex < currIdx);
 			if (((dictIssue == dictSmall) ?
 				     (matchIndex >= prefixIdxLimit) :
 				     1) &&
@@ -1469,12 +1470,12 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
 			      (LZ4_DISTANCE_MAX == LZ4_DISTANCE_ABSOLUTE_MAX)) ?
 				     1 :
 				     (matchIndex + LZ4_DISTANCE_MAX >=
-				      current)) &&
+				      currIdx)) &&
 			    (LZ4_read32(match) == LZ4_read32(ip))) {
 				token = op++;
 				*token = 0;
 				if (maybe_extMem)
-					offset = current - matchIndex;
+					offset = currIdx - matchIndex;
 				DEBUGLOG(
 					6,
 					"seq.start:%i, literals=%u, match.start:%i",
@@ -1770,22 +1771,16 @@ int LZ4_compress_destSize_extState(void *state, const char *src, char *dst,
 int LZ4_compress_destSize(const char *src, char *dst, int *srcSizePtr,
 			  int targetDstSize)
 {
-#if (LZ4_HEAPMODE)
-	LZ4_stream_t *const ctx = (LZ4_stream_t *)ALLOC(sizeof(
-		LZ4_stream_t)); /* malloc-calloc always properly aligned */
+	LZ4_stream_t *const ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
+	int result;
+
 	if (ctx == NULL)
 		return 0;
-#else
-	LZ4_stream_t ctxBody;
-	LZ4_stream_t *const ctx = &ctxBody;
-#endif
 
-	int result = LZ4_compress_destSize_extState_internal(
+	result = LZ4_compress_destSize_extState_internal(
 		ctx, src, dst, srcSizePtr, targetDstSize, 1);
 
-#if (LZ4_HEAPMODE)
-	FREEMEM(ctx);
-#endif
+	kfree(ctx);
 	return result;
 }
 
